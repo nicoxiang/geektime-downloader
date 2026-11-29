@@ -1,7 +1,6 @@
 package pdf
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -15,7 +14,6 @@ import (
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
-	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/device"
@@ -28,6 +26,9 @@ import (
 
 // PDFExtension ...
 const PDFExtension = ".pdf"
+
+// pdfMargin is the page margin in inches used when printing an article to PDF.
+const pdfMargin = 0.4
 
 // DownloadCommentsMode values for PrintArticlePageToPDF
 const (
@@ -98,7 +99,10 @@ func PrintArticlePageToPDF(parentCtx context.Context,
 			}
 		}
 	}
-	chromedp.ListenTarget(listenerCtx, listener)
+	if err := chromedp.Listen(listenerCtx, listener); err != nil {
+		logger.Errorf(err, "Failed to listen to chromedp events")
+		return err
+	}
 
 	deviceInfo := device.Info{
 		Name:      "Custom Device",
@@ -111,8 +115,11 @@ func PrintArticlePageToPDF(parentCtx context.Context,
 		Touch:     true,
 	}
 
-	tasks := chromedp.Tasks{
-		network.Enable(),
+	tasks := []chromedp.Action[chromedp.Void]{
+		chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+			_, err := cdp.Call(ctx, t, network.Enable, network.EnableParams{})
+			return err
+		}),
 		chromedp.Emulate(deviceInfo),
 		setCookies(cookies),
 		chromedp.Navigate(geektime.DefaultBaseURL + `/column/article/` + strconv.Itoa(aid)),
@@ -130,7 +137,7 @@ func PrintArticlePageToPDF(parentCtx context.Context,
 
 	logger.Infof("Begin download article pdf, articleID: %d, pdfFileName: %s", aid, pdfFileName)
 
-	err := chromedp.Run(timeoutCtx, tasks)
+	err := chromedp.Do(timeoutCtx, tasks...)
 	if err != nil {
 		if rateLimit {
 			logger.Warnf("Hit GeekTime rate limit when downloading article pdf, articleID: %d, pdfFileName: %s", aid, pdfFileName)
@@ -143,12 +150,18 @@ func PrintArticlePageToPDF(parentCtx context.Context,
 	return nil
 }
 
-func setCookies(cookies []*http.Cookie) chromedp.ActionFunc {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
-		expr := cdp.TimeSinceEpoch(time.Now().Add(180 * 24 * time.Hour))
+func setCookies(cookies []*http.Cookie) chromedp.Action[chromedp.Void] {
+	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		expr := cdp.TimeSinceEpoch(float64(time.Now().Add(180 * 24 * time.Hour).Unix()))
 
 		for _, c := range cookies {
-			err := network.SetCookie(c.Name, c.Value).WithExpires(&expr).WithDomain(geektime.GeekBangCookieDomain).WithHTTPOnly(true).Do(ctx)
+			_, err := cdp.Call(ctx, t, network.SetCookie, network.SetCookieParams{
+				Name:     c.Name,
+				Value:    c.Value,
+				Expires:  expr,
+				Domain:   geektime.GeekBangCookieDomain,
+				HTTPOnly: &c.HttpOnly,
+			})
 			if err != nil {
 				return err
 			}
@@ -157,8 +170,8 @@ func setCookies(cookies []*http.Cookie) chromedp.ActionFunc {
 	})
 }
 
-func hideRedundantElements() chromedp.ActionFunc {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
+func hideRedundantElements() chromedp.Action[chromedp.Void] {
+	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 		s := `
 			// 隐藏header导航栏
 			var header = document.querySelector('geek-header-mobile');
@@ -207,79 +220,55 @@ func hideRedundantElements() chromedp.ActionFunc {
 			}
 		`
 
-		_, exp, err := runtime.Evaluate(s).Do(ctx)
+		res, err := cdp.Call(ctx, t, runtime.Evaluate, runtime.EvaluateParams{Expression: s})
 		if err != nil {
 			return err
 		}
 
-		if exp != nil {
-			return exp
+		if res.ExceptionDetails != nil {
+			return &chromedp.ExceptionError{ExceptionDetails: res.ExceptionDetails}
 		}
 
 		return nil
 	})
 }
 
-func hideCommentsBlock() chromedp.ActionFunc {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
+func hideCommentsBlock() chromedp.Action[chromedp.Void] {
+	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 		hideCommentsExpression := `
 			var comments = document.querySelector('div[class^="Index_articleComments"]')
 			if(comments){
 				comments.style.display="none"
 			}
 		`
-		_, exp, err := runtime.Evaluate(hideCommentsExpression).Do(ctx)
+		res, err := cdp.Call(ctx, t, runtime.Evaluate, runtime.EvaluateParams{Expression: hideCommentsExpression})
 		if err != nil {
 			return err
 		}
 
-		if exp != nil {
-			return exp
+		if res.ExceptionDetails != nil {
+			return &chromedp.ExceptionError{ExceptionDetails: res.ExceptionDetails}
 		}
 
 		return nil
 	})
 }
 
-func printToPDF(fileName string) chromedp.ActionFunc {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
-		_, stream, err := page.PrintToPDF().
-			WithMarginTop(0.4).
-			WithMarginBottom(0.4).
-			WithMarginLeft(0.4).
-			WithMarginRight(0.4).
-			WithTransferMode(page.PrintToPDFTransferModeReturnAsStream).
-			Do(ctx)
+func printToPDF(fileName string) chromedp.Action[chromedp.Void] {
+	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		// PDFStream makes the browser return the PDF as a stream that chromedp
+		// reads in pieces instead of one huge base64 message, which is what made
+		// large pages time out before.
+		data, err := chromedp.PrintToPDF(
+			chromedp.PDFMargin(pdfMargin),
+			chromedp.PDFStream(),
+		)(ctx, t)
 		if err != nil {
 			return err
 		}
-
-		reader := &streamReader{
-			ctx:    ctx,
-			handle: stream,
-			r:      nil,
-			pos:    0,
-			eof:    false,
-		}
-
-		defer func() {
-			_ = reader.Close()
-		}()
 
 		// open file truncating any existing content so we always write from start
-		file, err := os.Create(fileName)
-		if err != nil {
-			return err
-		}
-
-		defer func() {
-			_ = file.Close()
-		}()
-
-		buffer := bufio.NewReader(reader)
-
-		_, err = buffer.WriteTo(file)
-		if err != nil {
+		if err := os.WriteFile(fileName, data, 0o644); err != nil {
 			return err
 		}
 
@@ -291,8 +280,8 @@ func printToPDF(fileName string) chromedp.ActionFunc {
 
 // touchScrollAction returns a chromedp.Action that performs repeated touch
 // scroll gestures until commentsDone is set or the action context is canceled.
-func touchScrollAction(commentsDone *uint32) chromedp.Action {
-	return chromedp.ActionFunc(func(ctx context.Context) error {
+func touchScrollAction(commentsDone *uint32) chromedp.Action[chromedp.Void] {
+	return chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
 		for {
 			if atomic.LoadUint32(commentsDone) == 1 {
 				return nil
@@ -305,15 +294,20 @@ func touchScrollAction(commentsDone *uint32) chromedp.Action {
 
 			logger.Infof("Performing touch scroll to load more comments")
 
-			c := chromedp.FromContext(ctx)
+			_, _ = cdp.Call(ctx, t, input.DispatchTouchEvent, input.DispatchTouchEventParams{
+				Type:        input.DispatchTouchEventTypeTouchStart,
+				TouchPoints: []*input.TouchPoint{{X: 300, Y: 800}},
+			})
 
-			ec := cdp.WithExecutor(ctx, c.Target)
+			_, _ = cdp.Call(ctx, t, input.DispatchTouchEvent, input.DispatchTouchEventParams{
+				Type:        input.DispatchTouchEventTypeTouchMove,
+				TouchPoints: []*input.TouchPoint{{X: 300, Y: 400}},
+			})
 
-			_ = input.DispatchTouchEvent(input.TouchStart, []*input.TouchPoint{{X: 300, Y: 800}}).Do(ec)
-
-			_ = input.DispatchTouchEvent(input.TouchMove, []*input.TouchPoint{{X: 300, Y: 400}}).Do(ec)
-
-			_ = input.DispatchTouchEvent(input.TouchEnd, []*input.TouchPoint{}).Do(ec)
+			_, _ = cdp.Call(ctx, t, input.DispatchTouchEvent, input.DispatchTouchEventParams{
+				Type:        input.DispatchTouchEventTypeTouchEnd,
+				TouchPoints: []*input.TouchPoint{},
+			})
 
 			time.Sleep(500 * time.Millisecond)
 		}
@@ -322,22 +316,20 @@ func touchScrollAction(commentsDone *uint32) chromedp.Action {
 
 // fetchAndHandleCommentList fetches the response body for a comment list request
 // and updates commentsDone when there are no more pages. It runs its work in a
-// separate goroutine so callers can call it without blocking the ListenTarget
+// separate goroutine so callers can call it without blocking the Listen
 // callback.
 func fetchAndHandleCommentList(ctx context.Context, reqID network.RequestID, url string, commentsDone *uint32) {
 	go func() {
 		logger.Infof("Begin fetching comment list: %s", url)
 
-		c := chromedp.FromContext(ctx)
-
-		body, err := network.GetResponseBody(reqID).Do(cdp.WithExecutor(ctx, c.Target))
+		res, err := chromedp.Call(ctx, network.GetResponseBody, network.GetResponseBodyParams{RequestID: reqID})
 		if err != nil {
 			logger.Errorf(err, "Failed to get comment response body")
 			return
 		}
 
 		var commentResp V4CommentListResponse
-		if err := json.Unmarshal(body, &commentResp); err != nil {
+		if err := json.Unmarshal(res.Body, &commentResp); err != nil {
 			logger.Errorf(err, "Failed to unmarshal comment response body")
 			return
 		}
