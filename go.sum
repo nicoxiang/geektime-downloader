@@ -8,8 +8,8 @@ github.com/briandowns/spinner v1.23.0 h1:alDF2guRWqa/FOZZYWjlMIx2L6H0wyewPxo/CH4
 github.com/briandowns/spinner v1.23.0/go.mod h1:rPG4gmXeN3wQV/TsAY4w8lPdIM6RX3yqeBQJSrbXjuE=
 github.com/cheggaaa/pb/v3 v3.3.0 h1:o9NmJGe0EkRqBmFxgTYKOPh6O/1TiQK9HL24DiH0skM=
 github.com/cheggaaa/pb/v3 v3.3.0/go.mod h1:flWHZ1sIDYXrj0CbD5o3svGYH1KOd6ncf3Pvp0yc3ko=
-github.com/chromedp/cdproto v0.160.10 h1:soPNCFzqDiD10c38uO6yi+TMVAHRWbtzA3mYnasagSE=
-github.com/chromedp/cdproto v0.160.10/go.mod h1:h68JaIuFr9o3yiayxEYhBdvaxgYO3shDrPSYhNlyfu0=
+github.com/chromedp/cdproto v0.160.11 h1:134kTJ9FCs3jqqH7GJnT2pPBaPdsaEhUwLzJJOoQbTs=
+github.com/chromedp/cdproto v0.160.11/go.mod h1:h68JaIuFr9o3yiayxEYhBdvaxgYO3shDrPSYhNlyfu0=
 github.com/chromedp/chromedp v0.24.0 h1:bARawUSS5gshTOsNbFz2YFJyjaQCt7IHcW6E2mqDABQ=
 github.com/chromedp/chromedp v0.24.0/go.mod h1:cz9BPo2oR1YBCu7e+KTdO+7uMvTTuEYh11fErlxdCuQ=
 github.com/chzyer/logex v1.1.10/go.mod h1:+Ywpsq7O8HXn0nuIou7OrIPyXbp3wmkHB+jjWRnGsAI=
