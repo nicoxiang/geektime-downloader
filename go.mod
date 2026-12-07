@@ -7,8 +7,8 @@ require (
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2
 	github.com/briandowns/spinner v1.23.0
 	github.com/cheggaaa/pb/v3 v3.3.0
-	github.com/chromedp/cdproto v0.160.10
-	github.com/chromedp/chromedp v0.24.0
+	github.com/chromedp/cdproto v0.160.12
+	github.com/chromedp/chromedp v0.24.3
 	github.com/chzyer/readline v1.5.1
 	github.com/go-resty/resty/v2 v2.16.2
 	github.com/google/uuid v1.6.0
