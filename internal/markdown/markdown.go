@@ -2,12 +2,12 @@ package markdown
 
 import (
 	"context"
-	"errors"
+	"crypto/md5"
+	"fmt"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,25 +28,13 @@ import (
 var (
 	converterOnce sync.Once
 	conv          *converter.Converter
-	imgRegexp     = regexp.MustCompile(`!\[(.*?)]\((.*?)\)`)
 )
 
 // MDExtension ...
 const MDExtension = ".md"
 
-type markdownString struct {
-	sync.Mutex
-	s string
-}
-
-func (ms *markdownString) ReplaceAll(o, n string) {
-	ms.Lock()
-	defer ms.Unlock()
-	ms.s = strings.ReplaceAll(ms.s, o, n)
-}
-
 // Download article as markdown
-func Download(ctx context.Context, html, title, dir string, aid int) error {
+func Download(ctx context.Context, rawHTML, title, dir string, aid int) error {
 	logger.Infof("Begin download article markdown, articleID: %d, title: %s", aid, title)
 
 	select {
@@ -57,60 +45,159 @@ func Download(ctx context.Context, html, title, dir string, aid int) error {
 
 	markdwonFileName := path.Join(dir, filenamify.Filenamify(title)+MDExtension)
 
-	// step1: convert to md string
-	markdown, err := getDefaultConverter().ConvertString(html)
+	// step1: parse article html, ConvertString does exactly the same under the hood
+	doc, err := html.Parse(strings.NewReader(rawHTML))
+	if err != nil {
+		logger.Errorf(err, "Failed to parse article html, articleID: %d, title: %s", aid, title)
+		return err
+	}
+
+	// step2: download images and rewrite <img src> to the local relative path.
+	// The converter rewrites/encodes urls (e.g. "*" -> "%2A"), so the url in the
+	// html is not necessarily the url found in the markdown. Rewriting the source
+	// before converting keeps both sides in sync without touching the markdown.
+	if err := downloadImages(ctx, doc, dir, aid); err != nil {
+		logger.Errorf(err, "Failed to download article images, articleID: %d, title: %s", aid, title)
+		return err
+	}
+
+	// step3: convert to md string
+	markdown, err := getDefaultConverter().ConvertNode(doc)
 	if err != nil {
 		logger.Errorf(err, "Failed to convert article html to markdown, articleID: %d, title: %s", aid, title)
 		return err
 	}
-	// step2: download images
-	ss := &markdownString{s: markdown}
-	imageURLs := findAllImages(markdown)
 
-	// images/aid/imageName.png
-	imagesFolder := filepath.Join(dir, "images", strconv.Itoa(aid))
-
-	if _, err := os.Stat(imagesFolder); errors.Is(err, os.ErrNotExist) {
-		err = os.MkdirAll(imagesFolder, os.ModePerm)
-		if err != nil {
-			return err
-		}
-	}
-
-	err = writeImageFile(ctx, imageURLs, dir, imagesFolder, ss)
+	// step4: write md file
+	f, err := os.Create(markdwonFileName)
 	if err != nil {
-		logger.Errorf(err, "Failed to download article images, articleID: %d, title: %s, imagesURLs: %v", aid, title, imageURLs)
 		return err
 	}
-
-	f, err := os.Create(markdwonFileName)
 	defer func() {
 		_ = f.Close()
 	}()
-	if err != nil {
-		return err
-	}
-	// step3: write md file
-	_, err = f.WriteString("# " + title + "\n" + ss.s)
-	if err != nil {
+	if _, err = f.WriteString("# " + title + "\n" + string(markdown)); err != nil {
 		return err
 	}
 	logger.Infof("Finish download article markdown, articleID: %d, title: %s", aid, title)
 	return nil
 }
 
-func findAllImages(md string) (images []string) {
-	for _, matches := range imgRegexp.FindAllStringSubmatch(md, -1) {
-		if len(matches) == 3 {
-			s := matches[2]
-			isImg, err := isImageURL(s)
-			if err == nil && isImg {
-				images = append(images, s)
-			}
-			// sometime exists broken image url, just ignore
+// downloadImages downloads every remote <img> of the document and rewrites its
+// src to the local relative path, always slash separated so it stays a valid
+// markdown link target on every platform.
+func downloadImages(ctx context.Context, doc *html.Node, dir string, aid int) error {
+	// images/aid/imageName.png
+	imagesFolder := filepath.Join(dir, "images", strconv.Itoa(aid))
+	// create the folder even when the article has no image at all,
+	// the article directory has to exist before the markdown file is created
+	if err := os.MkdirAll(imagesFolder, os.ModePerm); err != nil {
+		return err
+	}
+
+	var imgs []*html.Node
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if dom.NodeName(n) == "img" {
+			imgs = append(imgs, n)
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
 		}
 	}
-	return
+	walk(doc)
+
+	downloaded := make(map[string]string, len(imgs)) // image url -> local relative path
+	usedNames := make(map[string]string, len(imgs))  // file name -> image url
+
+	for _, img := range imgs {
+		src := strings.TrimSpace(dom.GetAttributeOr(img, "src", ""))
+		if src == "" {
+			continue
+		}
+		if !isRemoteImage(src) {
+			// a data uri can not be downloaded, a relative url has no base domain
+			if !strings.HasPrefix(strings.ToLower(src), "data:") {
+				logger.Warnf("Skip image with unsupported url, articleID: %d, src: %s", aid, src)
+			}
+			continue
+		}
+
+		rel, ok := downloaded[src]
+		if !ok {
+			name := uniqueImageName(imageFileName(src), src, usedNames)
+			imageLocalFullPath := filepath.Join(imagesFolder, name)
+
+			headers := make(map[string]string, 2)
+			headers[geektime.Origin] = geektime.DefaultBaseURL
+			headers[geektime.UserAgent] = geektime.DefaultUserAgent
+
+			if _, err := downloader.DownloadFileConcurrently(ctx, imageLocalFullPath, src, headers, 1); err != nil {
+				return fmt.Errorf("failed to download image %s: %w", src, err)
+			}
+
+			r, err := filepath.Rel(dir, imageLocalFullPath)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(r)
+			downloaded[src] = rel
+		}
+
+		setAttribute(img, "src", rel)
+	}
+	return nil
+}
+
+// imageFileName derives a safe file name from an image url.
+// The query/fragment has to be cut first: the last path segment of
+// ".../abc.jpg?wh=2172x948" would otherwise be "abc.jpg?wh=2172x948", and a
+// markdown title containing a slash ("... "C/S架构") would be taken as part of
+// the path and produce an invalid windows file name.
+func imageFileName(src string) string {
+	name := src
+	if i := strings.IndexAny(name, "?#"); i > 0 {
+		name = name[:i]
+	}
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	// Filenamify removes the windows forbidden characters, "#" and "%" are
+	// dropped as well because they would break the markdown link
+	name = strings.NewReplacer("#", "-", "%", "-").Replace(filenamify.Filenamify(name))
+	if name == "" || name == "." || name == ".." {
+		name = fmt.Sprintf("image-%x", md5.Sum([]byte(src)))
+	}
+	return name
+}
+
+// uniqueImageName keeps two different images from sharing one file name, the
+// same image url with different size parameters has the same path segment.
+func uniqueImageName(name, src string, used map[string]string) string {
+	if owner, ok := used[name]; !ok || owner == src {
+		used[name] = src
+		return name
+	}
+	candidate := fmt.Sprintf("%x%s", md5.Sum([]byte(src)), path.Ext(name))
+	used[candidate] = src
+	return candidate
+}
+
+// isRemoteImage reports whether the url can be fetched by the downloader
+func isRemoteImage(src string) bool {
+	u, err := url.Parse(src)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https")
+}
+
+func setAttribute(n *html.Node, key, value string) {
+	for i := range n.Attr {
+		if n.Attr[i].Key == key {
+			n.Attr[i].Val = value
+			return
+		}
+	}
+	n.Attr = append(n.Attr, html.Attribute{Key: key, Val: value})
 }
 
 func getDefaultConverter() *converter.Converter {
@@ -186,54 +273,4 @@ func unwrapNode(n *html.Node) {
 		c = next
 	}
 	parent.RemoveChild(n)
-}
-
-func writeImageFile(ctx context.Context,
-	imageURLs []string,
-	dir,
-	imagesFolder string,
-	ms *markdownString,
-) (err error) {
-	for _, imageURL := range imageURLs {
-		segments := strings.Split(imageURL, "/")
-		f := segments[len(segments)-1]
-		if i := strings.Index(f, "?"); i > 0 {
-			f = f[:i]
-		}
-		imageLocalFullPath := filepath.Join(imagesFolder, f)
-
-		headers := make(map[string]string, 2)
-		headers[geektime.Origin] = geektime.DefaultBaseURL
-		headers[geektime.UserAgent] = geektime.DefaultUserAgent
-
-		_, err := downloader.DownloadFileConcurrently(ctx, imageLocalFullPath, imageURL, headers, 1)
-		if err != nil {
-			return err
-		}
-
-		rel, _ := filepath.Rel(dir, imageLocalFullPath)
-		ms.ReplaceAll(imageURL, filepath.ToSlash(rel))
-	}
-	return nil
-}
-
-func isImageURL(urlStr string) (bool, error) {
-	// 解析 URL
-	parsedURL, err := url.ParseRequestURI(urlStr)
-	if err != nil {
-		return false, err
-	}
-	// 提取路径部分
-	filePath := parsedURL.Path
-
-	// 获取文件扩展名并转换为小写
-	ext := strings.ToLower(path.Ext(filePath))
-
-	// 检查扩展名是否属于图片类型
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tiff":
-		return true, nil
-	default:
-		return false, nil
-	}
 }
